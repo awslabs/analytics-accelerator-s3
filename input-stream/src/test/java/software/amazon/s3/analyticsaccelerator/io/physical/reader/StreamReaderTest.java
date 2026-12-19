@@ -23,12 +23,15 @@ import java.io.ByteArrayInputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -37,6 +40,7 @@ import software.amazon.s3.analyticsaccelerator.common.telemetry.Telemetry;
 import software.amazon.s3.analyticsaccelerator.common.telemetry.TelemetryConfiguration;
 import software.amazon.s3.analyticsaccelerator.io.physical.PhysicalIOConfiguration;
 import software.amazon.s3.analyticsaccelerator.io.physical.data.Block;
+import software.amazon.s3.analyticsaccelerator.io.physical.data.BlobStoreIndexCache;
 import software.amazon.s3.analyticsaccelerator.request.*;
 import software.amazon.s3.analyticsaccelerator.util.BlockKey;
 import software.amazon.s3.analyticsaccelerator.util.MetricKey;
@@ -220,6 +224,48 @@ public class StreamReaderTest {
     streamReader.read(blocks, ReadMode.SYNC);
 
     verify(mockExecutorService, times(1)).submit(any(Runnable.class));
+  }
+
+  @Test
+  void read_whenExecutorRejects_setsErrorOnBlocksAndRemovesThem() {
+    Block block = createMockBlock(0, 9);
+    List<Block> blocks = Collections.singletonList(block);
+    when(mockExecutorService.submit(any(Runnable.class)))
+        .thenThrow(new RejectedExecutionException("rejected"));
+
+    assertDoesNotThrow(() -> streamReader.read(blocks, ReadMode.SYNC));
+
+    verify(block).setError(argThat(e -> e.getCause() instanceof RejectedExecutionException));
+    verify(mockRemoveBlocksFunc).accept(blocks);
+  }
+
+  @Test
+  void read_whenExecutorRejects_unblocksWaitingReader() {
+    ObjectKey objectKey =
+        ObjectKey.builder().s3URI(S3URI.of("bucket", "key")).etag("etag").build();
+    BlockKey blockKey = new BlockKey(objectKey, new Range(0, 9));
+    Block block = new Block(blockKey, 0, mock(BlobStoreIndexCache.class), new Metrics());
+    ExecutorService shutdownExecutor = Executors.newSingleThreadExecutor();
+    shutdownExecutor.shutdown();
+    StreamReader reader =
+        new StreamReader(
+            mock(ObjectClient.class),
+            objectKey,
+            shutdownExecutor,
+            removedBlocks -> {},
+            new Metrics(),
+            OpenStreamInformation.DEFAULT,
+            telemetry,
+            PhysicalIOConfiguration.DEFAULT);
+
+    assertDoesNotThrow(() -> reader.read(Collections.singletonList(block), ReadMode.SYNC));
+
+    assertTrue(block.isDataReady());
+    IOException thrown =
+        assertTimeoutPreemptively(
+            Duration.ofSeconds(1),
+            () -> assertThrows(IOException.class, () -> block.read(0)));
+    assertTrue(thrown.getCause() instanceof RejectedExecutionException);
   }
 
   @Test
@@ -444,6 +490,7 @@ public class StreamReaderTest {
     readTask.run();
 
     verify(mockRemoveBlocksFunc).accept(blocks);
+    verify(block).setError(any(IOException.class));
   }
 
   @Test
@@ -511,6 +558,23 @@ public class StreamReaderTest {
             argThat(
                 blocksToRemove ->
                     blocksToRemove.size() == 1 && blocksToRemove.contains(unfilledBlock)));
+    verify(unfilledBlock).setError(any(IOException.class));
+    verify(filledBlock, never()).setError(any());
+  }
+
+  @Test
+  void processReadTask_error_setsErrorOnBlocksAndRemovesThem() throws IOException {
+    Block block = createMockBlock(0, 4);
+    List<Block> blocks = Collections.singletonList(block);
+    AssertionError fatal = new AssertionError("fatal");
+    when(mockObjectClient.getObject(any(GetRequest.class), eq(openStreamInfo)))
+        .thenThrow(fatal);
+
+    Runnable readTask = invokeProcessReadTask(blocks, ReadMode.SYNC);
+
+    assertThrows(AssertionError.class, readTask::run);
+    verify(block).setError(any(IOException.class));
+    verify(mockRemoveBlocksFunc).accept(blocks);
   }
 
   @Test

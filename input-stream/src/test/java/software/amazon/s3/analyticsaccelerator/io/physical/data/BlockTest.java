@@ -21,6 +21,7 @@ import static org.mockito.Mockito.*;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.*;
@@ -381,5 +382,15 @@ public class BlockTest {
 
     CompletableFuture.allOf(futures.toArray(new CompletableFuture<?>[0])).join();
     executor.shutdown();
+  }
+
+  @Test
+  void testReadTimesOutWhenDataNeverBecomesReady() {
+    Block block = new Block(blockKey, 0, mockIndexCache, mockMetrics, 50);
+
+    IOException thrown =
+        assertTimeoutPreemptively(
+            Duration.ofSeconds(2), () -> assertThrows(IOException.class, () -> block.read(0)));
+    assertTrue(thrown.getMessage().contains("timed out after 50 ms"));
   }
 }

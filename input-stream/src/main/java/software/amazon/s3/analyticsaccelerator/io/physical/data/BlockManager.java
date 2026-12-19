@@ -228,7 +228,12 @@ public class BlockManager implements Closeable {
             for (int blockIndex : group) {
               BlockKey blockKey = new BlockKey(objectKey, getBlockIndexRange(blockIndex));
               Block block =
-                  new Block(blockKey, generation, this.indexCache, this.aggregatingMetrics);
+                  new Block(
+                      blockKey,
+                      generation,
+                      this.indexCache,
+                      this.aggregatingMetrics,
+                      this.configuration.getBlockReadTimeout());
               // Add block to the store for future reference
               blockStore.add(block);
               blocksToFill.add(block);
