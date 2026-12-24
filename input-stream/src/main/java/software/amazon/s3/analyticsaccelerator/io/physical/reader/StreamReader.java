@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import lombok.NonNull;
@@ -141,7 +142,12 @@ public class StreamReader implements Closeable {
       justification = "Intentional fire-and-forget task")
   public void read(@NonNull final List<Block> blocks, ReadMode readMode) {
     Preconditions.checkArgument(!blocks.isEmpty(), "`blocks` list must not be empty");
-    threadPool.submit(processReadTask(blocks, readMode));
+    try {
+      threadPool.submit(processReadTask(blocks, readMode));
+    } catch (RejectedExecutionException e) {
+      LOG.error("Failed to submit block read task", e);
+      setErrorOnBlocksAndRemove(blocks, new IOException("Failed to submit block read task", e));
+    }
   }
 
   /**
@@ -196,8 +202,9 @@ public class StreamReader implements Closeable {
 
                         if (objectContent == null) {
                           // Couldn't successfully get the response from S3.
-                          // Remove blocks from store and complete async operation
-                          removeNonFilledBlocksFromStore(nonFilledBlocks);
+                          // Fail blocks from store and complete async operation
+                          setErrorOnBlocksAndRemove(
+                              nonFilledBlocks, new IOException("Failed to fetch object content"));
                           return;
                         }
                         inputStream = objectContent.getStream();
@@ -205,7 +212,9 @@ public class StreamReader implements Closeable {
                             readBlocksFromStream(
                                 inputStream, nonFilledBlocks, requestRange.getStart());
                         if (!success) {
-                          removeNonFilledBlocksFromStore(nonFilledBlocks);
+                          setErrorOnBlocksAndRemove(
+                              nonFilledBlocks,
+                              new IOException("Failed to read all blocks from stream"));
                         }
                       } finally {
                         if (inputStream != null) {
@@ -213,14 +222,15 @@ public class StreamReader implements Closeable {
                         }
                       }
                     });
-              } catch (Exception e) {
+              } catch (Throwable e) {
                 LOG.error("Unexpected exception while reading blocks", e);
-                if (e instanceof IOException) {
-                  setErrorOnBlocksAndRemove(blocks, (IOException) e);
-                } else {
-                  IOException ioException =
-                      new IOException("Unexpected error during block reading", e);
-                  setErrorOnBlocksAndRemove(blocks, ioException);
+                IOException ioException =
+                    e instanceof IOException
+                        ? (IOException) e
+                        : new IOException("Unexpected error during block reading", e);
+                setErrorOnBlocksAndRemove(blocks, ioException);
+                if (e instanceof Error) {
+                  throw (Error) e;
                 }
               }
             });
@@ -382,18 +392,6 @@ public class StreamReader implements Closeable {
         blocks.stream().filter(block -> !block.isDataReady()).collect(Collectors.toList());
     nonReadyBlocks.forEach(block -> block.setError(error));
     this.removeBlocksFunc.accept(nonReadyBlocks);
-  }
-
-  /**
-   * Removes blocks that failed to be populated with data from the data store. This cleanup ensures
-   * failed blocks don't remain in an inconsistent state.
-   *
-   * @param blocks the list of blocks to check and potentially remove if not filled with data
-   */
-  private void removeNonFilledBlocksFromStore(List<Block> blocks) {
-    // Filter out blocks that don't have data and remove them via callback
-    this.removeBlocksFunc.accept(
-        blocks.stream().filter(block -> !block.isDataReady()).collect(Collectors.toList()));
   }
 
   /**

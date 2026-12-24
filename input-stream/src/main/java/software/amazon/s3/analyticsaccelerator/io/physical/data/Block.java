@@ -18,11 +18,13 @@ package software.amazon.s3.analyticsaccelerator.io.physical.data;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import lombok.Getter;
 import lombok.NonNull;
 import software.amazon.s3.analyticsaccelerator.common.Metrics;
 import software.amazon.s3.analyticsaccelerator.common.Preconditions;
+import software.amazon.s3.analyticsaccelerator.io.physical.PhysicalIOConfiguration;
 import software.amazon.s3.analyticsaccelerator.util.BlockKey;
 import software.amazon.s3.analyticsaccelerator.util.MetricKey;
 
@@ -49,6 +51,7 @@ public class Block implements Closeable {
 
   private final BlobStoreIndexCache indexCache;
   private final Metrics aggregatingMetrics;
+  private final long readTimeoutMillis;
 
   /**
    * A synchronization aid that allows threads to wait until the block's data is available.
@@ -81,13 +84,39 @@ public class Block implements Closeable {
       long generation,
       @NonNull BlobStoreIndexCache indexCache,
       @NonNull Metrics aggregatingMetrics) {
+    this(
+        blockKey,
+        generation,
+        indexCache,
+        aggregatingMetrics,
+        PhysicalIOConfiguration.DEFAULT.getBlockReadTimeout());
+  }
+
+  /**
+   * Constructs a {@link Block} object with an explicit wait timeout.
+   *
+   * @param blockKey the key identifying the object and byte range
+   * @param generation the generation number of this block in a sequential read pattern
+   * @param indexCache blobstore index cache
+   * @param aggregatingMetrics blobstore metrics
+   * @param readTimeoutMillis maximum time in milliseconds to wait for block data
+   */
+  public Block(
+      @NonNull BlockKey blockKey,
+      long generation,
+      @NonNull BlobStoreIndexCache indexCache,
+      @NonNull Metrics aggregatingMetrics,
+      long readTimeoutMillis) {
     Preconditions.checkArgument(
         0 <= generation, "`generation` must be non-negative; was: %s", generation);
+    Preconditions.checkArgument(
+        readTimeoutMillis > 0, "`readTimeoutMillis` must be positive; was: %s", readTimeoutMillis);
 
     this.blockKey = blockKey;
     this.generation = generation;
     this.indexCache = indexCache;
     this.aggregatingMetrics = aggregatingMetrics;
+    this.readTimeoutMillis = readTimeoutMillis;
   }
 
   /**
@@ -184,7 +213,12 @@ public class Block implements Closeable {
    */
   private void awaitData() throws IOException {
     try {
-      dataReadyLatch.await();
+      if (!dataReadyLatch.await(readTimeoutMillis, TimeUnit.MILLISECONDS)) {
+        throw new IOException(
+            "Error while reading data. Request timed out after "
+                + readTimeoutMillis
+                + " ms while waiting for block data");
+      }
     } catch (InterruptedException e) {
       throw new IOException("Error while reading data. Read interrupted while waiting for data", e);
     }
